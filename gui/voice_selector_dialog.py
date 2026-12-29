@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal, Slot, QUrl
+from core.settings_store import SettingsStore
+from PySide6.QtCore import QBuffer, QIODevice, Qt, Signal, Slot, QUrl
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -164,6 +166,7 @@ class VoiceRow(QFrame):
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
         name = QLabel(self.voice.name)
+        name.setTextFormat(Qt.TextFormat.PlainText)
         name.setObjectName("voiceName")
         title_row.addWidget(name)
         if self.voice.is_s2s:
@@ -179,6 +182,7 @@ class VoiceRow(QFrame):
         info.addLayout(title_row)
 
         vt = QLabel(self.voice.voice_type)
+        vt.setTextFormat(Qt.TextFormat.PlainText)
         vt.setObjectName("voiceType")
         info.addWidget(vt)
 
@@ -225,8 +229,10 @@ class VoiceRow(QFrame):
 
 class VoiceSelectorDialog(QDialog):
     voice_selected = Signal(str)
+    _sample_ready = Signal(int, bytes, str)
 
-    def __init__(self, current_voice: str = "", parent=None, engine: str = "huoshan", qwen_api_key: str = "") -> None:
+    def __init__(self, current_voice: str = "", parent=None, engine: str = "huoshan", qwen_api_key: str = "",
+                 store: SettingsStore | None = None) -> None:
         super().__init__(parent)
         self.setWindowFlags(
             (self.windowFlags() & ~Qt.WindowType.FramelessWindowHint)
@@ -240,6 +246,11 @@ class VoiceSelectorDialog(QDialog):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         self.setMinimumSize(960, 720)
         self._engine = engine
+        self._store = store
+        self._library = dict(store.get().doubao_voices) if store and engine == "huoshan" else {}
+        self._preview_token = 0
+        self._sample = QBuffer(self)
+        self._sample_ready.connect(self._play_sample)
         self._qwen_api_key = qwen_api_key
         self._voices = load_qwen_voices() if engine == "qwen" else load_voices()
         self._tts_thread = None
@@ -252,6 +263,7 @@ class VoiceSelectorDialog(QDialog):
         self._mode_chips: dict[str, _Chip] = {}
         self._mode_group: QButtonGroup | None = None
         self._selected_label = QLabel()
+        self._selected_label.setTextFormat(Qt.TextFormat.PlainText)
         self._list_layout = QVBoxLayout()
         self._player = QMediaPlayer(self)
         self._audio_out = QAudioOutput(self)
@@ -259,6 +271,7 @@ class VoiceSelectorDialog(QDialog):
         self._playing_voice = ""
         self._player.playbackStateChanged.connect(self._on_playback_state)
         self._build_ui()
+        self.restore_selection(current_voice)
         self._refresh_rows()
         self._update_selected_label()
 
@@ -297,7 +310,10 @@ class VoiceSelectorDialog(QDialog):
         search_row.addWidget(self._search, 1)
         self._mode_group = QButtonGroup(self)
         self._mode_group.setExclusive(True)
-        for key, label in (("all", "全部"), ("s2s", "同传音色"), ("tts", "TTS 音色")):
+        modes = [("all", "全部"), ("s2s", "同传音色"), ("tts", "TTS 音色")]
+        if self._engine == "huoshan":
+            modes.append(("mine", "我的音色"))
+        for key, label in modes:
             chip = _Chip(label)
             chip.setChecked(key == "all")
             self._mode_chips[key] = chip
@@ -330,7 +346,21 @@ class VoiceSelectorDialog(QDialog):
             self._lang_chips[lc] = chip
             chips_row.addWidget(chip)
         chips_row.addStretch(1)
-        root.addLayout(chips_row)
+        self._filters = QWidget()
+        self._filters.setLayout(chips_row)
+        root.addWidget(self._filters)
+
+        self._library_bar = QWidget()
+        bar = QHBoxLayout(self._library_bar)
+        bar.setContentsMargins(20, 4, 20, 10)
+        self._library_label = QLabel()
+        self._library_label.setObjectName("voiceFilterLabel")
+        bar.addWidget(self._library_label, 1)
+        add = QPushButton("＋ 添加音色")
+        add.setObjectName("voiceApplyButton")
+        add.clicked.connect(lambda: self._edit_voice())
+        bar.addWidget(add)
+        root.addWidget(self._library_bar)
 
         # Voice list
         scroll = QScrollArea()
@@ -413,19 +443,36 @@ class VoiceSelectorDialog(QDialog):
                 widget.deleteLater()
         self._rows.clear()
 
-        matches = [v for v in self._voices if self._matches(v)]
+        mine = self._current_mode() == "mine"
+        self._filters.setVisible(not mine)
+        self._library_bar.setVisible(mine)
+        self._library_label.setText(f"我的音色（{len(self._library)}） · 仅打字翻译 · 试听将调用豆包服务")
+        if mine:
+            query = self._search.text().strip().casefold()
+            matches = [
+                Voice(sid, name or sid, "", "", "声音复刻 2.0" if sid.startswith("S_") else "语音合成 2.0", "🎙", "")
+                for sid, name in self._library.items() if query in f"{name} {sid}".casefold()
+            ]
+        else:
+            matches = [v for v in self._voices if self._matches(v)]
         # S2S voices first, then by name
         matches.sort(key=lambda v: (not v.is_s2s, v.name))
 
         if not matches:
-            empty = QLabel("没有匹配的音色")
+            empty = QLabel("还没有音色，点击「＋ 添加音色」保存你的音色 ID" if mine and not self._library else "没有匹配的音色")
             empty.setObjectName("voiceEmpty")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self._list_layout.insertWidget(0, empty)
             return
 
         for voice in matches:
-            row = VoiceRow(voice, force_playable=(self._engine == "qwen"))
+            row = VoiceRow(voice, force_playable=mine or self._engine == "qwen")
+            if mine:
+                for text, action in (("编辑", self._edit_voice), ("删除", self._delete_voice)):
+                    button = QPushButton(text)
+                    button.setObjectName("voiceSecondaryButton")
+                    button.clicked.connect(lambda checked=False, sid=voice.voice_type, fn=action: fn(sid))
+                    row.layout().addWidget(button)
             row.clicked.connect(self._select_voice)
             row.preview.connect(self._on_preview)
             row.set_selected(voice.voice_type == self._current_voice)
@@ -447,7 +494,9 @@ class VoiceSelectorDialog(QDialog):
         self._update_selected_label()
 
     def _update_selected_label(self) -> None:
-        self._selected_label.setText(f"当前选择：{self._current_voice or '服务默认音色'}")
+        label = self._library.get(self._current_voice) or self._current_voice or "服务默认音色"
+        self._selected_label.setText(f"当前选择：{label}")
+        self._selected_label.setToolTip(self._current_voice)
 
     @Slot()
     def _accept_selection(self) -> None:
@@ -470,6 +519,143 @@ class VoiceSelectorDialog(QDialog):
             return
         if self._engine == "qwen":
             self._preview_qwen(voice_type)
+        elif voice_type in self._library:
+            self._preview_custom(voice_type)
+
+    def restore_selection(self, sid: str) -> None:
+        self._current_voice = sid
+        if sid in self._library:
+            self._search.clear()
+            self._mode_chips["mine"].setChecked(True)
+
+    def _edit_voice(self, old: str = "") -> None:
+        editor = QDialog(self)
+        editor.setObjectName("voiceDialog")
+        editor.setWindowTitle("编辑音色" if old else "添加音色")
+        editor.setMinimumWidth(420)
+        layout = QVBoxLayout(editor)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
+        name = QLineEdit(self._library.get(old, ""))
+        name.setMaxLength(40)
+        speaker = QLineEdit(old)
+        speaker.setPlaceholderText("粘贴音色 ID，例如 S_Ab123")
+        for title, field in (("音色名称（选填）", name), ("音色 ID", speaker)):
+            label = QLabel(title)
+            label.setObjectName("voiceFilterLabel")
+            layout.addWidget(label)
+            field.setObjectName("voiceSearch")
+            layout.addWidget(field)
+        hint = QLabel("S_ 开头使用声音复刻 2.0，其他 ID 使用语音合成 2.0。")
+        hint.setObjectName("voiceDialogSubtitle")
+        layout.addWidget(hint)
+        actions = QHBoxLayout()
+        layout.addLayout(actions)
+
+        def submit(preview: bool) -> None:
+            sid = speaker.text().strip()
+            if not sid or any(c.isspace() for c in sid) or not sid.isprintable():
+                hint.setText("请填写有效音色 ID，ID 中请勿包含空格。")
+                return
+            if sid in S2S_VOICE_TYPES:
+                hint.setText("这是同传音色，请在「同传音色」中选择。")
+                return
+            if sid != old and sid in self._library:
+                hint.setText("该 ID 已在我的音色库中。")
+                return
+            if preview:
+                self._preview_custom(sid)
+                return
+            self._save_library(old, sid, name.text().strip())
+            editor.accept()
+
+        for text, callback in (("▶ 试听", lambda: submit(True)), ("取消", editor.reject),
+                               ("保存", lambda: submit(False))):
+            button = QPushButton(text)
+            button.setObjectName("voiceApplyButton" if text == "保存" else "voiceSecondaryButton")
+            button.setAutoDefault(False)
+            button.setDefault(text == "保存")
+            button.clicked.connect(callback)
+            actions.addWidget(button)
+            if text == "▶ 试听":
+                actions.addStretch()
+        editor.exec()
+        self._stop_preview()
+        editor.deleteLater()
+
+    def _delete_voice(self, sid: str) -> None:
+        if QMessageBox.question(self, "删除音色", "确认删除该音色？若正在使用，将恢复默认音色。") == QMessageBox.Yes:
+            self._save_library(sid, "", "")
+
+    def _save_library(self, old: str, sid: str, name: str) -> None:
+        library = self._library.copy()
+        library.pop(old, None)
+        if sid:
+            library[sid] = name
+        if self._store:
+            current = self._store.get()
+            active_changed = bool(old and old != sid and current.s2s_speaker_id == old)
+            self._store.save(replace(current, doubao_voices=library,
+                                     s2s_speaker_id=sid if active_changed else current.s2s_speaker_id))
+            if active_changed and current.translator_engine == "huoshan":
+                self.voice_selected.emit(sid)
+        self._library = library
+        if sid or self._current_voice == old:
+            self._current_voice = sid
+        self._search.clear()
+        self._refresh_rows()
+        self._update_selected_label()
+
+    def _preview_custom(self, sid: str) -> None:
+        import asyncio
+        import threading
+        from app_core.typed_engine import doubao_tts_stream, doubao_voice_config
+
+        self._stop_preview()
+        key = self._store.get().volc_api_key if self._store else ""
+        if not key:
+            QMessageBox.warning(self, "试听", "请先在设置中填写火山引擎 App Key。")
+            return
+        token = self._preview_token
+        self._playing_voice = sid
+        for row in self._rows:
+            row.set_playing(row.voice.voice_type == sid)
+        cfg = doubao_voice_config(key, sid, custom=True)
+
+        def worker() -> None:
+            pcm = bytearray()
+            error = ""
+            try:
+                asyncio.run(doubao_tts_stream(cfg, "你好，这是我的自定义音色。", pcm.extend))
+                if not pcm:
+                    error = "没有收到音频，请检查音色 ID 和资源权限。"
+            except Exception as exc:
+                error = str(exc) or "语音合成失败"
+            try:
+                self._sample_ready.emit(token, bytes(pcm), error)
+            except RuntimeError:
+                pass  # Window was destroyed during synthesis.
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(int, bytes, str)
+    def _play_sample(self, token: int, pcm: bytes, error: str) -> None:
+        if token != self._preview_token:
+            return
+        if error:
+            self._stop_preview()
+            QMessageBox.warning(self, "试听失败", error)
+            return
+        import io
+        import wave
+        audio = io.BytesIO()
+        with wave.open(audio, "wb") as wav:
+            wav.setparams((1, 2, 24000, 0, "NONE", ""))
+            wav.writeframes(pcm)
+        self._sample.setData(audio.getvalue())
+        self._sample.open(QIODevice.OpenModeFlag.ReadOnly)
+        self._player.setSourceDevice(self._sample, QUrl("sample.wav"))
+        self._player.play()
 
     def _preview_qwen(self, voice_type: str) -> None:
         if not self._qwen_api_key:
@@ -513,7 +699,15 @@ class VoiceSelectorDialog(QDialog):
         self._player.setSource(QUrl.fromLocalFile(path))
         self._player.play()
 
+    def done(self, result: int) -> None:
+        self._stop_preview()
+        super().done(result)
+
     def _stop_preview(self) -> None:
+        self._preview_token += 1
+        if self._sample.isOpen():
+            self._player.setSource(QUrl())
+            self._sample.close()
         if self._player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
             self._player.stop()
         self._playing_voice = ""

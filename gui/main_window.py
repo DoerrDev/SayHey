@@ -34,7 +34,7 @@ from gui.float_input import FloatingInputWindow
 from gui.overlay_window import SubtitleOverlay
 from core.hotkey import HoldHotkeyMonitor, HotkeyManager, format_hotkey
 from gui.toast import show_toast
-from app_core.typed_engine import DoubaoTranslateConfig, DoubaoTtsConfig, resolve_doubao_tts_speaker
+from app_core.typed_engine import DoubaoTranslateConfig, doubao_voice_config
 from app_core.typed_controller import TypedTranslateController, TypedConfig
 from app_core.qwen_engine import QwenMtConfig, QwenTtsConfig
 from core.bridge import TypedTranslateThread
@@ -328,9 +328,8 @@ class MainWindow(QMainWindow):
         s = self._store.get()
         cfg = TypedConfig(
             translate=DoubaoTranslateConfig(api_key=s.volc_api_key),
-            tts=DoubaoTtsConfig(
-                api_key=s.volc_api_key,
-                speaker_id=resolve_doubao_tts_speaker(s.s2s_speaker_id),
+            tts=doubao_voice_config(
+                s.volc_api_key, s.s2s_speaker_id, custom=s.s2s_speaker_id in s.doubao_voices,
             ),
             source_language=self._typed_panel.selected_source(),
             target_language=self._typed_panel.selected_target(),
@@ -586,6 +585,9 @@ class MainWindow(QMainWindow):
 
         if simultaneous_enabled:
             zh_to_zh = src_lang == "zh" and tgt_lang == "zh"
+            if engine == "huoshan" and speaker_id in self._store.get().doubao_voices:
+                QMessageBox.warning(self, "音色不匹配", "我的音色仅用于打字翻译，请先选择同传音色或使用默认音色。")
+                return
             if not zh_to_zh and voice_is_s2s(engine, speaker_id) is False:
                 speaker_id = ""
                 self._mic_panel.set_speaker_id("")
@@ -625,7 +627,7 @@ class MainWindow(QMainWindow):
                     translator_engine=engine,
                     s2s_source_language=src_lang,
                     s2s_target_language=tgt_lang,
-                    s2s_speaker_id=speaker_id,
+                    s2s_speaker_id=speaker_id if engine == "huoshan" else self._store.get().s2s_speaker_id,
                     mic_simultaneous_interpretation_enabled=simultaneous_enabled,
                     mic_push_to_translate_enabled=push_to_translate_enabled,
                     s2s_speech_rate=speech_rate,
@@ -875,11 +877,12 @@ class MainWindow(QMainWindow):
                 parent=self,
                 engine=engine,
                 qwen_api_key=self._store.get().qwen_api_key,
+                store=self._store,
             )
             dlg.voice_selected.connect(self._on_voice_selected)
             self._voice_dlg = dlg
         else:
-            dlg._current_voice = self._mic_panel.selected_speaker_id()
+            dlg.restore_selection(self._mic_panel.selected_speaker_id())
             dlg._refresh_rows()
             dlg._update_selected_label()
         dlg.show()
@@ -904,6 +907,8 @@ class MainWindow(QMainWindow):
             return
         prev_engine = getattr(self, "_last_engine", "huoshan")
         if prev_engine != s.translator_engine:
+            if getattr(self, "_voice_dlg", None):
+                self._voice_dlg.close()
             if self._mic_thread and self._mic_thread.isRunning():
                 self._mic_thread.request_stop()
                 self._log_panel.append(f"引擎切换 {prev_engine}→{s.translator_engine}：已停止同传")

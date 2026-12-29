@@ -81,6 +81,7 @@ class AppSettings:
     mic_hotword_set: str = ""
     typed_hotword_set: str = ""
     game_hotword_set: str = ""
+    doubao_voices: dict[str, str] = field(default_factory=dict)
 
 
 class SettingsStore:

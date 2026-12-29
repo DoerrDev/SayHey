@@ -250,6 +250,13 @@ class DoubaoTtsConfig:
     resource_id: str = _TTS_RESOURCE_ID_DEFAULT
 
 
+def doubao_voice_config(api_key: str, speaker_id: str, *, custom: bool) -> DoubaoTtsConfig:
+    if not custom:
+        return DoubaoTtsConfig(api_key, resolve_doubao_tts_speaker(speaker_id))
+    resource = "seed-icl-2.0" if speaker_id.startswith("S_") else _TTS_RESOURCE_ID_DEFAULT
+    return DoubaoTtsConfig(api_key, speaker_id, resource_id=resource)
+
+
 def resolve_doubao_tts_speaker(speaker_id: str) -> str:
     speaker_id = (speaker_id or "").strip()
     if not speaker_id:
