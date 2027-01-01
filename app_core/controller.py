@@ -45,6 +45,7 @@ class AppConfig:
     monitor_device_name: str = ""
     monitor_gain: float = 1.0
     push_to_translate_enabled: bool = False
+    tts_resource_id: str = ""
 
 
 class VoiceTranslatorController:
@@ -111,6 +112,7 @@ class VoiceTranslatorController:
                         target_language=self.config.target_language,
                         sample_rate=self.config.sample_rate,
                         speaker_id=self.config.speaker_id,
+                        tts_resource_id=self.config.tts_resource_id,
                         speech_rate=self.config.speech_rate,
                         hotwords=dict(self.config.hotwords or {}),
                     ),

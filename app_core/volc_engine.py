@@ -13,6 +13,7 @@ from google.protobuf.json_format import MessageToDict
 CURRENT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(CURRENT_DIR))
 
+from app_core.doubao_voices import voice_error
 from app_core.translator import TranslatorConfig, TranslatorEvent, TranslatorEventCallback
 from python_protogen.common.events_pb2 import Type
 from python_protogen.products.understanding.ast.ast_service_pb2 import TranslateRequest
@@ -212,7 +213,8 @@ class VolcAstS2SEngine:
             self._emit("status", message=f"[usage] {usage}")
         elif response.event == Type.SessionFailed:
             message = response.response_meta.Message or "unknown error"
-            self._emit("error", message=f"session failed: {message}")
+            resource = self.config.tts_resource_id if self.config else ""
+            self._emit("error", message=f"session failed: {voice_error(message, resource)}")
         elif response.event == Type.SessionFinished:
             self._emit("status", message="[session] finished")
 
@@ -244,6 +246,9 @@ class VolcAstS2SEngine:
         request.request.speech_rate = self.config.speech_rate
         if self.config.speaker_id:
             request.request.speaker_id = self.config.speaker_id
+            if self.config.tts_resource_id:
+                request.request.tts_resource_id = self.config.tts_resource_id
+                request.request.is_custom_speaker = self.config.tts_resource_id.startswith("seed-icl-")
         if self.config.hotwords:
             for k, v in self.config.hotwords.items():
                 if k and v:

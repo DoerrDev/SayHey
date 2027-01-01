@@ -12,6 +12,8 @@ from urllib import error, request
 import websockets
 from websockets.exceptions import InvalidStatusCode
 
+from app_core.doubao_voices import voice_error, voice_resource
+
 
 # ---------- Doubao Machine Translation (REST) ----------
 
@@ -250,10 +252,10 @@ class DoubaoTtsConfig:
     resource_id: str = _TTS_RESOURCE_ID_DEFAULT
 
 
-def doubao_voice_config(api_key: str, speaker_id: str, *, custom: bool) -> DoubaoTtsConfig:
+def doubao_voice_config(api_key: str, speaker_id: str, *, custom: bool, resource_id: str = "") -> DoubaoTtsConfig:
     if not custom:
         return DoubaoTtsConfig(api_key, resolve_doubao_tts_speaker(speaker_id))
-    resource = "seed-icl-2.0" if speaker_id.startswith("S_") else _TTS_RESOURCE_ID_DEFAULT
+    resource = voice_resource(speaker_id, resource_id)
     return DoubaoTtsConfig(api_key, speaker_id, resource_id=resource)
 
 
@@ -378,7 +380,7 @@ async def doubao_tts_stream(
                 msg = frame.get("payload", b"")
                 if isinstance(msg, bytes):
                     msg = msg.decode("utf-8", errors="ignore")
-                raise RuntimeError(f"TTS 错误：{msg}")
+                raise RuntimeError(f"TTS 错误：{voice_error(str(msg), cfg.resource_id)}")
             elif ev in {_EVENT_SESSION_FINISHED, _EVENT_TTS_ENDED}:
                 break
         try:

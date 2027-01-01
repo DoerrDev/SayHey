@@ -13,6 +13,7 @@ class TranslatorConfig:
     speech_rate: int = 0
     provider_options: dict[str, str] = field(default_factory=dict)
     hotwords: dict[str, str] = field(default_factory=dict)
+    tts_resource_id: str = ""
 
 
 @dataclass(frozen=True)

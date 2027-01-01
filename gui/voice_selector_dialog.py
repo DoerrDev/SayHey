@@ -4,11 +4,13 @@ import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from app_core.doubao_voices import VOICE_RESOURCES, voice_resource
 from core.settings_store import SettingsStore
 from PySide6.QtCore import QBuffer, QIODevice, Qt, Signal, Slot, QUrl
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -247,7 +249,9 @@ class VoiceSelectorDialog(QDialog):
         self.setMinimumSize(960, 720)
         self._engine = engine
         self._store = store
-        self._library = dict(store.get().doubao_voices) if store and engine == "huoshan" else {}
+        settings = store.get() if store and engine == "huoshan" else None
+        self._library = dict(settings.doubao_voices) if settings else {}
+        self._resources = dict(settings.doubao_voice_resources) if settings else {}
         self._preview_token = 0
         self._sample = QBuffer(self)
         self._sample_ready.connect(self._play_sample)
@@ -292,7 +296,7 @@ class VoiceSelectorDialog(QDialog):
         sub_text = (
             "Qwen 官方音色：标有「同传可用」的支持同声传译，其余为 TTS 专用（仅打字翻译）。可用上方筛选按钮切换。"
             if self._engine == "qwen"
-            else "数据来源 seed-tts-2.0；标有「同传可用」的两个音色可用于同声传译，其余仅打字翻译。"
+            else "同声传译可使用标有「同传可用」的音色。复刻音色请在「我的音色」中添加。"
         )
         subtitle = QLabel(sub_text)
         subtitle.setObjectName("voiceDialogSubtitle")
@@ -446,11 +450,12 @@ class VoiceSelectorDialog(QDialog):
         mine = self._current_mode() == "mine"
         self._filters.setVisible(not mine)
         self._library_bar.setVisible(mine)
-        self._library_label.setText(f"我的音色（{len(self._library)}） · 仅打字翻译 · 试听将调用豆包服务")
+        self._library_label.setText(f"我的音色（{len(self._library)}） · 支持同传和打字翻译 · 试听将调用豆包服务")
         if mine:
             query = self._search.text().strip().casefold()
             matches = [
-                Voice(sid, name or sid, "", "", "声音复刻 2.0" if sid.startswith("S_") else "语音合成 2.0", "🎙", "")
+                Voice(sid, name or sid, "", "", VOICE_RESOURCES[voice_resource(sid, self._resources.get(sid, ""))],
+                      "🎙", "", is_s2s=True)
                 for sid, name in self._library.items() if query in f"{name} {sid}".casefold()
             ]
         else:
@@ -546,7 +551,27 @@ class VoiceSelectorDialog(QDialog):
             layout.addWidget(label)
             field.setObjectName("voiceSearch")
             layout.addWidget(field)
-        hint = QLabel("S_ 开头使用声音复刻 2.0，其他 ID 使用语音合成 2.0。")
+        resource = QComboBox()
+        resource.addItem("自动（按 ID 前缀，默认 2.0）", "")
+        for rid, label in VOICE_RESOURCES.items():
+            resource.addItem(f"{label}  ·  {rid}", rid)
+        resource.setCurrentIndex(max(0, resource.findData(self._resources.get(old, ""))))
+        title = QLabel("音色资源类型")
+        title.setObjectName("voiceFilterLabel")
+        layout.addWidget(title)
+        layout.addWidget(resource)
+        hint = QLabel()
+        hint.setWordWrap(True)
+
+        def update_hint() -> None:
+            sid = speaker.text().strip()
+            rid = voice_resource(sid, resource.currentData())
+            hint.setText(f"将使用{VOICE_RESOURCES[rid]}。请与火山控制台中的音色版本保持一致。"
+                         if sid else "自动模式下 S_ 开头使用声音复刻 2.0，其他 ID 使用语音合成 2.0。")
+
+        speaker.textChanged.connect(update_hint)
+        resource.currentIndexChanged.connect(update_hint)
+        update_hint()
         hint.setObjectName("voiceDialogSubtitle")
         layout.addWidget(hint)
         actions = QHBoxLayout()
@@ -564,9 +589,9 @@ class VoiceSelectorDialog(QDialog):
                 hint.setText("该 ID 已在我的音色库中。")
                 return
             if preview:
-                self._preview_custom(sid)
+                self._preview_custom(sid, resource.currentData())
                 return
-            self._save_library(old, sid, name.text().strip())
+            self._save_library(old, sid, name.text().strip(), resource.currentData())
             editor.accept()
 
         for text, callback in (("▶ 试听", lambda: submit(True)), ("取消", editor.reject),
@@ -587,18 +612,23 @@ class VoiceSelectorDialog(QDialog):
         if QMessageBox.question(self, "删除音色", "确认删除该音色？若正在使用，将恢复默认音色。") == QMessageBox.Yes:
             self._save_library(sid, "", "")
 
-    def _save_library(self, old: str, sid: str, name: str) -> None:
+    def _save_library(self, old: str, sid: str, name: str, resource_id: str = "") -> None:
         library = self._library.copy()
+        resources = self._resources.copy()
+        resources.pop(old, None)
+        if sid and resource_id:
+            resources[sid] = resource_id
         library.pop(old, None)
         if sid:
             library[sid] = name
         if self._store:
             current = self._store.get()
             active_changed = bool(old and old != sid and current.s2s_speaker_id == old)
-            self._store.save(replace(current, doubao_voices=library,
+            self._store.save(replace(current, doubao_voices=library, doubao_voice_resources=resources,
                                      s2s_speaker_id=sid if active_changed else current.s2s_speaker_id))
             if active_changed and current.translator_engine == "huoshan":
                 self.voice_selected.emit(sid)
+        self._resources = resources
         self._library = library
         if sid or self._current_voice == old:
             self._current_voice = sid
@@ -606,7 +636,7 @@ class VoiceSelectorDialog(QDialog):
         self._refresh_rows()
         self._update_selected_label()
 
-    def _preview_custom(self, sid: str) -> None:
+    def _preview_custom(self, sid: str, resource_id: str | None = None) -> None:
         import asyncio
         import threading
         from app_core.typed_engine import doubao_tts_stream, doubao_voice_config
@@ -620,7 +650,9 @@ class VoiceSelectorDialog(QDialog):
         self._playing_voice = sid
         for row in self._rows:
             row.set_playing(row.voice.voice_type == sid)
-        cfg = doubao_voice_config(key, sid, custom=True)
+        if resource_id is None:
+            resource_id = self._resources.get(sid, "")
+        cfg = doubao_voice_config(key, sid, custom=True, resource_id=resource_id)
 
         def worker() -> None:
             pcm = bytearray()

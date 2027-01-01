@@ -34,6 +34,7 @@ from gui.float_input import FloatingInputWindow
 from gui.overlay_window import SubtitleOverlay
 from core.hotkey import HoldHotkeyMonitor, HotkeyManager, format_hotkey
 from gui.toast import show_toast
+from app_core.doubao_voices import voice_resource
 from app_core.typed_engine import DoubaoTranslateConfig, doubao_voice_config
 from app_core.typed_controller import TypedTranslateController, TypedConfig
 from app_core.qwen_engine import QwenMtConfig, QwenTtsConfig
@@ -330,6 +331,7 @@ class MainWindow(QMainWindow):
             translate=DoubaoTranslateConfig(api_key=s.volc_api_key),
             tts=doubao_voice_config(
                 s.volc_api_key, s.s2s_speaker_id, custom=s.s2s_speaker_id in s.doubao_voices,
+                resource_id=s.doubao_voice_resources.get(s.s2s_speaker_id, ""),
             ),
             source_language=self._typed_panel.selected_source(),
             target_language=self._typed_panel.selected_target(),
@@ -583,12 +585,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "按住翻译", "请先在设置 → 快捷键中设置「按住时翻译」快捷键")
             return
 
+        tts_resource_id = ""
         if simultaneous_enabled:
             zh_to_zh = src_lang == "zh" and tgt_lang == "zh"
-            if engine == "huoshan" and speaker_id in self._store.get().doubao_voices:
-                QMessageBox.warning(self, "音色不匹配", "我的音色仅用于打字翻译，请先选择同传音色或使用默认音色。")
-                return
-            if not zh_to_zh and voice_is_s2s(engine, speaker_id) is False:
+            settings = self._store.get()
+            if engine == "huoshan" and speaker_id in settings.doubao_voices:
+                tts_resource_id = voice_resource(speaker_id, settings.doubao_voice_resources.get(speaker_id, ""))
+            elif not zh_to_zh and voice_is_s2s(engine, speaker_id) is False:
                 speaker_id = ""
                 self._mic_panel.set_speaker_id("")
                 self._log_panel.append("当前音色非同传音色，已切换为默认模式")
@@ -612,6 +615,7 @@ class MainWindow(QMainWindow):
             config.source_language = src_lang
             config.target_language = tgt_lang
             config.speaker_id = speaker_id
+            config.tts_resource_id = tts_resource_id
             config.simultaneous_interpretation_enabled = simultaneous_enabled
             config.push_to_translate_enabled = simultaneous_enabled and push_to_translate_enabled
             config.speech_rate = speech_rate
